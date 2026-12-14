@@ -14,7 +14,10 @@ const io = new Server(server, {
 app.use((req, res, next) => {
   res.set("Referrer-Policy", "no-referrer");
   res.set("X-Content-Type-Options", "nosniff");
-  res.set("Permissions-Policy", "display-capture=()");
+  res.set(
+    "Permissions-Policy",
+    "camera=(self), microphone=(self), display-capture=()",
+  );
   if (
     req.path === "/" ||
     req.path.endsWith(".html") ||
@@ -61,6 +64,28 @@ function sanitizeAvatar(avatar) {
   }
 
   return avatar;
+}
+
+function sanitizeRelayId(value) {
+  if (typeof value !== "string") {
+    return "";
+  }
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 80) {
+    return "";
+  }
+  return trimmed;
+}
+
+function sanitizeReactionEmoji(emoji) {
+  if (typeof emoji !== "string") {
+    return "";
+  }
+  const trimmed = emoji.trim();
+  if (!trimmed || trimmed.length > 64) {
+    return "";
+  }
+  return trimmed;
 }
 
 function getPeerList() {
@@ -279,12 +304,46 @@ io.on("connection", (socket) => {
   });
 
   socket.on("message-reaction", ({ to, msgId, emoji, action }) => {
-    if (!to || !msgId || !emoji || !action) {
+    const cleanEmoji = sanitizeReactionEmoji(emoji);
+    const cleanMsgId = sanitizeRelayId(msgId);
+    if (!to || !cleanMsgId || !cleanEmoji || (action !== "add" && action !== "remove")) {
       return;
     }
 
-    relayToPeer(socket, "message-reaction", { to, msgId, emoji, action });
+    relayToPeer(socket, "message-reaction", {
+      to,
+      msgId: cleanMsgId,
+      emoji: cleanEmoji,
+      action,
+    });
   });
+
+  socket.on(
+    "group-message-reaction",
+    ({ groupId, msgId, senderId, emoji, action }) => {
+      const cleanEmoji = sanitizeReactionEmoji(emoji);
+      const cleanMsgId = sanitizeRelayId(msgId);
+      const cleanSenderId = sanitizeRelayId(senderId);
+      if (
+        !isGroupMember(groupId, socket.id) ||
+        !cleanMsgId ||
+        !cleanSenderId ||
+        !cleanEmoji ||
+        (action !== "add" && action !== "remove")
+      ) {
+        return;
+      }
+
+      socket.to(groupId).emit("group-message-reaction", {
+        from: socket.id,
+        groupId,
+        msgId: cleanMsgId,
+        senderId: cleanSenderId,
+        emoji: cleanEmoji,
+        action,
+      });
+    },
+  );
 
   socket.on("msg-delivered", ({ to, msgId }) => {
     relayToPeer(socket, "msg-delivered", { to, msgId });

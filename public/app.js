@@ -1,12 +1,42 @@
 const socket = io();
 
 const QUICK_REACTIONS = ["❤️", "👍", "😂", "🔥"];
-const ATTACHMENT_SIZE_LIMIT = 12 * 1024 * 1024;
+const EDIT_WINDOW_MS = 2 * 60 * 1000;
+const EDIT_GRACE_MS = 5000;
+const TEXT_ENVELOPE_PREFIX = "\u0001e2ee2";
+const ATTACHMENT_SIZE_LIMIT = 8 * 1024 * 1024;
+const IMAGE_PICK_LIMIT = 30 * 1024 * 1024;
 const NAME_STORAGE_KEY = "e2ee.displayName";
 const THEME_STORAGE_KEY = "e2ee.theme";
+const WALLPAPER_STORAGE_KEY = "e2ee.wallpaper";
+const WALLPAPER_IMAGE_KEY = "e2ee.wallpaperImage";
 const AVATAR_STORAGE_KEY = "e2ee.avatar";
 const INSTALL_DISMISS_KEY = "e2ee.installDismissed";
-const ICE_SERVERS = [{ urls: "stun:stun.l.google.com:19302" }];
+const ICE_SERVERS = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun.cloudflare.com:3478" },
+  {
+    urls: "turn:openrelay.metered.ca:80",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+  {
+    urls: "turn:openrelay.metered.ca:80?transport=tcp",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+  {
+    urls: "turn:openrelay.metered.ca:443",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+  {
+    urls: "turns:openrelay.metered.ca:443?transport=tcp",
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
+];
 
 const NAME_ADJECTIVES = [
   "Amber", "Brave", "Calm", "Dusk", "Eager", "Frost", "Gentle", "Hidden",
@@ -56,6 +86,15 @@ const statusEl = document.getElementById("status");
 const presenceSummaryEl = document.getElementById("presence-summary");
 const notificationsBtnEl = document.getElementById("notifications-btn");
 const themeBtnEl = document.getElementById("theme-btn");
+const themeModalEl = document.getElementById("theme-modal");
+const themeCloseBtnEl = document.getElementById("theme-close-btn");
+const themeModesEl = document.getElementById("theme-modes");
+const wallpaperGridEl = document.getElementById("wallpaper-grid");
+const wallpaperPhotoPreviewEl = document.getElementById("wallpaper-photo-preview");
+const wallpaperPhotoChipEl = document.getElementById("wallpaper-photo-chip");
+const wallpaperPhotoChooseEl = document.getElementById("wallpaper-photo-choose");
+const wallpaperPhotoClearEl = document.getElementById("wallpaper-photo-clear");
+const wallpaperPhotoInputEl = document.getElementById("wallpaper-photo-input");
 const displayNameInputEl = document.getElementById("display-name-input");
 const myAvatarEl = document.getElementById("my-avatar");
 const avatarInputEl = document.getElementById("avatar-input");
@@ -81,6 +120,14 @@ const attachmentInputEl = document.getElementById("attachment-input");
 const msgInputEl = document.getElementById("msg-input");
 const sendBtnEl = document.getElementById("send-btn");
 const composerEl = document.getElementById("composer");
+const composerContextEl = document.getElementById("composer-context");
+const composerContextLabelEl = document.getElementById("composer-context-label");
+const composerContextTextEl = document.getElementById("composer-context-text");
+const composerContextCancelEl = document.getElementById("composer-context-cancel");
+const selectBarEl = document.getElementById("select-bar");
+const selectCountEl = document.getElementById("select-count");
+const selectCancelEl = document.getElementById("select-cancel");
+const selectDeleteEl = document.getElementById("select-delete");
 const appEl = document.getElementById("app");
 const welcomeEl = document.getElementById("welcome");
 const conversationEl = document.getElementById("conversation");
@@ -140,13 +187,21 @@ let outgoingTypingPeerId = null;
 let outgoingTypingTimer = null;
 let displayName = localStorage.getItem(NAME_STORAGE_KEY) || "";
 let myAvatar = localStorage.getItem(AVATAR_STORAGE_KEY) || "";
+let themeMode = "system";
 let deferredInstallPrompt = null;
 let nameUpdateTimer = null;
 let stickToBottom = true;
+let replyDraft = null;
+let editingMessage = null;
+let draftBeforeEdit = null;
+let selectionMode = false;
+const selectedKeys = new Set();
 let pendingMediaFile = null;
 let pendingMediaUrl = null;
+let mediaPrepareToken = 0;
 let viewOnceOpen = null;
 let callSession = null;
+const earlyIceByPeer = new Map();
 let ringtoneCtx = null;
 let ringtoneTimer = null;
 
@@ -332,12 +387,26 @@ function compressImageFile(file, size = 128, quality = 0.72) {
 }
 
 async function handleAvatarFile(file) {
-  if (!file || !file.type.startsWith("image/")) {
+  if (!file) {
+    return;
+  }
+  const head = new Uint8Array(await file.slice(0, 64).arrayBuffer());
+  let mime = (file.type || "").toLowerCase().split(";")[0].trim();
+  if (!mime.startsWith("image/")) {
+    mime = sniffMediaMime(head, file.name);
+  }
+  if (!mime.startsWith("image/")) {
     showToast("Please choose an image.", "error");
     return;
   }
+  const typed =
+    mime === (file.type || "").toLowerCase()
+      ? file
+      : new File([await file.arrayBuffer()], file.name || "avatar", {
+          type: mime,
+        });
   try {
-    const dataUrl = await compressImageFile(file);
+    const dataUrl = await compressImageFile(typed);
     myAvatar = dataUrl;
     localStorage.setItem(AVATAR_STORAGE_KEY, dataUrl);
     refreshOwnAvatar();
@@ -376,28 +445,213 @@ function generateDummyNameFromJwk(jwk) {
 
 function preferredTheme() {
   const saved = localStorage.getItem(THEME_STORAGE_KEY);
-  if (saved === "light" || saved === "dark") {
+  if (saved === "light" || saved === "dark" || saved === "system") {
     return saved;
+  }
+  return "system";
+}
+
+function resolveTheme(mode) {
+  if (mode === "light" || mode === "dark") {
+    return mode;
   }
   return window.matchMedia("(prefers-color-scheme: light)").matches
     ? "light"
     : "dark";
 }
 
-function applyTheme(theme) {
-  const next = theme === "light" ? "light" : "dark";
-  document.documentElement.dataset.theme = next;
-  localStorage.setItem(THEME_STORAGE_KEY, next);
-  themeBtnEl.innerHTML = next === "dark" ? ICONS.sun : ICONS.moon;
-  themeBtnEl.title =
-    next === "dark" ? "Switch to light mode" : "Switch to dark mode";
-  themeBtnEl.setAttribute("aria-label", themeBtnEl.title);
+function updateThemeControls() {
+  themeModesEl?.querySelectorAll("[data-theme-mode]").forEach((button) => {
+    const active = button.dataset.themeMode === themeMode;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-checked", active ? "true" : "false");
+  });
+  wallpaperGridEl?.querySelectorAll("[data-wallpaper-id]").forEach((button) => {
+    const active =
+      button.dataset.wallpaperId === document.documentElement.dataset.wallpaper;
+    button.classList.toggle("active", active);
+    button.setAttribute("aria-pressed", active ? "true" : "false");
+  });
+  const photo = readWallpaperPhoto();
+  const photoActive = document.documentElement.dataset.wallpaper === "photo" && Boolean(photo);
+  wallpaperPhotoPreviewEl?.classList.toggle("active", photoActive);
+  if (wallpaperPhotoChipEl) {
+    wallpaperPhotoChipEl.style.backgroundImage = photo ? `url("${photo}")` : "";
+  }
+  if (wallpaperPhotoClearEl) {
+    wallpaperPhotoClearEl.hidden = !photo;
+  }
 }
 
-function toggleTheme() {
-  applyTheme(
-    document.documentElement.dataset.theme === "dark" ? "light" : "dark",
+function applyTheme(mode) {
+  themeMode =
+    mode === "light" || mode === "dark" || mode === "system" ? mode : "system";
+  const resolved = resolveTheme(themeMode);
+  document.documentElement.dataset.theme = resolved;
+  document.documentElement.dataset.themeMode = themeMode;
+  localStorage.setItem(THEME_STORAGE_KEY, themeMode);
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) {
+    meta.setAttribute("content", resolved === "light" ? "#f0f2f5" : "#111b21");
+  }
+  updateThemeControls();
+}
+
+function isStoredWallpaperPhoto(value) {
+  return (
+    typeof value === "string" &&
+    value.length > 32 &&
+    value.length <= 1400000 &&
+    /^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(value)
   );
+}
+
+function readWallpaperPhoto() {
+  const stored = localStorage.getItem(WALLPAPER_IMAGE_KEY) || "";
+  return isStoredWallpaperPhoto(stored) ? stored : "";
+}
+
+function clearWallpaperPhotoStyle() {
+  document.documentElement.style.removeProperty("--wallpaper-photo");
+}
+
+function paintWallpaperPhoto(dataUrl) {
+  document.documentElement.dataset.wallpaper = "photo";
+  document.documentElement.style.setProperty(
+    "--wallpaper-photo",
+    `url("${dataUrl}")`,
+  );
+}
+
+function applyWallpaper(id) {
+  const allowed = new Set([
+    "default",
+    "dusk",
+    "ocean",
+    "forest",
+    "sand",
+    "blush",
+    "graphite",
+    "midnight",
+  ]);
+  const next = allowed.has(id) ? id : "default";
+  localStorage.removeItem(WALLPAPER_IMAGE_KEY);
+  clearWallpaperPhotoStyle();
+  if (next === "default") {
+    delete document.documentElement.dataset.wallpaper;
+  } else {
+    document.documentElement.dataset.wallpaper = next;
+  }
+  localStorage.setItem(WALLPAPER_STORAGE_KEY, next);
+  updateThemeControls();
+}
+
+function restoreWallpaper() {
+  const saved = localStorage.getItem(WALLPAPER_STORAGE_KEY) || "default";
+  if (saved === "photo") {
+    const photo = readWallpaperPhoto();
+    if (photo) {
+      paintWallpaperPhoto(photo);
+      updateThemeControls();
+      return;
+    }
+  }
+  applyWallpaper(saved);
+}
+
+async function compressWallpaperFile(file) {
+  const url = URL.createObjectURL(file);
+  try {
+    const image = await loadHtmlImage(url);
+    let edge = 1400;
+    let quality = 0.72;
+    let dataUrl = "";
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const scale = Math.min(
+        1,
+        edge / Math.max(image.naturalWidth, image.naturalHeight),
+      );
+      const width = Math.max(1, Math.round(image.naturalWidth * scale));
+      const height = Math.max(1, Math.round(image.naturalHeight * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = width;
+      canvas.height = height;
+      const context = canvas.getContext("2d", { alpha: false });
+      context.fillStyle = "#0b141a";
+      context.fillRect(0, 0, width, height);
+      context.drawImage(image, 0, 0, width, height);
+      dataUrl = canvas.toDataURL("image/jpeg", quality);
+      if (dataUrl.length <= 900000) {
+        return dataUrl;
+      }
+      edge = Math.round(edge * 0.72);
+      quality = Math.max(0.5, quality - 0.08);
+    }
+    if (!isStoredWallpaperPhoto(dataUrl)) {
+      throw new Error("That photo is too large to keep on this device.");
+    }
+    return dataUrl;
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function handleWallpaperPhoto(file) {
+  if (!file) {
+    return;
+  }
+  const head = new Uint8Array(await file.slice(0, 64).arrayBuffer());
+  let mime = (file.type || "").toLowerCase().split(";")[0].trim();
+  if (!mime.startsWith("image/")) {
+    mime = sniffMediaMime(head, file.name);
+  }
+  if (!mime.startsWith("image/")) {
+    showToast("Please choose an image.", "error");
+    return;
+  }
+  const typed =
+    mime === (file.type || "").toLowerCase().split(";")[0].trim()
+      ? file
+      : new File([await file.arrayBuffer()], file.name || "wallpaper", {
+          type: mime,
+        });
+  const previousId = localStorage.getItem(WALLPAPER_STORAGE_KEY);
+  const previousImage = localStorage.getItem(WALLPAPER_IMAGE_KEY);
+  try {
+    const dataUrl = await compressWallpaperFile(typed);
+    localStorage.setItem(WALLPAPER_IMAGE_KEY, dataUrl);
+    localStorage.setItem(WALLPAPER_STORAGE_KEY, "photo");
+    paintWallpaperPhoto(dataUrl);
+    updateThemeControls();
+  } catch (error) {
+    try {
+      if (previousImage) {
+        localStorage.setItem(WALLPAPER_IMAGE_KEY, previousImage);
+      } else {
+        localStorage.removeItem(WALLPAPER_IMAGE_KEY);
+      }
+      if (previousId) {
+        localStorage.setItem(WALLPAPER_STORAGE_KEY, previousId);
+      } else {
+        localStorage.removeItem(WALLPAPER_STORAGE_KEY);
+      }
+    } catch {
+      // The new photo did not fit. Leave the previous wallpaper if it is still there.
+    }
+    showToast(
+      error?.name === "QuotaExceededError"
+        ? "Not enough space on this device for that photo."
+        : error.message || "Could not set that photo.",
+      "error",
+    );
+  } finally {
+    wallpaperPhotoInputEl.value = "";
+  }
+}
+
+function openThemePanel() {
+  updateThemeControls();
+  themeModalEl.hidden = false;
 }
 
 function showToast(text, kind = "info") {
@@ -444,16 +698,258 @@ function formatFileSize(bytes) {
 }
 
 function bytesToBase64(bytes) {
-  const chunkSize = 0x8000;
+  const chunkSize = 0x2000;
   let binary = "";
   for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+    binary += String.fromCharCode.apply(
+      null,
+      bytes.subarray(i, i + chunkSize),
+    );
   }
   return btoa(binary);
 }
 
 function base64ToBytes(value) {
-  return Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function readAscii(bytes, start, length) {
+  let out = "";
+  for (let i = 0; i < length && start + i < bytes.length; i += 1) {
+    out += String.fromCharCode(bytes[start + i]);
+  }
+  return out;
+}
+
+function sniffMediaMime(bytes, fallbackName = "") {
+  if (
+    bytes.length >= 3 &&
+    bytes[0] === 0xff &&
+    bytes[1] === 0xd8 &&
+    bytes[2] === 0xff
+  ) {
+    return "image/jpeg";
+  }
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return "image/png";
+  }
+  if (bytes.length >= 6) {
+    const gif = readAscii(bytes, 0, 6);
+    if (gif === "GIF87a" || gif === "GIF89a") {
+      return "image/gif";
+    }
+  }
+  if (
+    bytes.length >= 12 &&
+    readAscii(bytes, 0, 4) === "RIFF" &&
+    readAscii(bytes, 8, 4) === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  if (bytes.length >= 12 && readAscii(bytes, 4, 4) === "ftyp") {
+    const brand = readAscii(bytes, 8, 4).toLowerCase();
+    if (brand === "avif") {
+      return "image/avif";
+    }
+    if (
+      ["heic", "heix", "hevc", "hevx", "heim", "heis", "hevm", "mif1", "msf1"].includes(
+        brand,
+      )
+    ) {
+      return "image/heic";
+    }
+    if (brand === "qt  ") {
+      return "video/quicktime";
+    }
+    return "video/mp4";
+  }
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x1a &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0xdf &&
+    bytes[3] === 0xa3
+  ) {
+    return "video/webm";
+  }
+  const name = (fallbackName || "").toLowerCase();
+  if (name.endsWith(".png")) return "image/png";
+  if (name.endsWith(".gif")) return "image/gif";
+  if (name.endsWith(".webp")) return "image/webp";
+  if (name.endsWith(".heic") || name.endsWith(".heif")) return "image/heic";
+  if (name.endsWith(".avif")) return "image/avif";
+  if (name.endsWith(".jpg") || name.endsWith(".jpeg")) return "image/jpeg";
+  if (name.endsWith(".mov")) return "video/quicktime";
+  if (name.endsWith(".webm")) return "video/webm";
+  if (name.endsWith(".mp4") || name.endsWith(".m4v")) return "video/mp4";
+  return "";
+}
+
+function effectiveMime(bytes, declared, name) {
+  const clean = (declared || "").toLowerCase().split(";")[0].trim();
+  const head = bytes
+    ? bytes.subarray(0, Math.min(64, bytes.length))
+    : new Uint8Array();
+  const sniffed = sniffMediaMime(head, name || "");
+  if (sniffed) {
+    return sniffed;
+  }
+  return clean || "application/octet-stream";
+}
+
+function loadHtmlImage(url) {
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => {
+      if (!image.naturalWidth || !image.naturalHeight) {
+        reject(new Error("Could not read that photo."));
+        return;
+      }
+      resolve(image);
+    };
+    image.onerror = () => {
+      reject(
+        new Error(
+          "This photo format isn't supported on this phone. Save it as a JPEG and try again.",
+        ),
+      );
+    };
+    image.src = url;
+  });
+}
+
+function drawContainCanvas(image, maxWidth, maxHeight) {
+  const canvas = document.createElement("canvas");
+  const scale = Math.min(
+    1,
+    maxWidth / image.naturalWidth,
+    maxHeight / image.naturalHeight,
+  );
+  canvas.width = Math.max(1, Math.round(image.naturalWidth * scale));
+  canvas.height = Math.max(1, Math.round(image.naturalHeight * scale));
+  const context = canvas.getContext("2d");
+  context.drawImage(image, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+
+function canvasToJpegBlob(canvas, quality) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob(
+      (blob) => {
+        if (!blob) {
+          reject(new Error("Could not prepare that photo."));
+          return;
+        }
+        resolve(blob);
+      },
+      "image/jpeg",
+      quality,
+    );
+  });
+}
+
+async function transcodeImageBytes(bytes, mime, name) {
+  const url = URL.createObjectURL(
+    new Blob([bytes], { type: mime || "application/octet-stream" }),
+  );
+  try {
+    const image = await loadHtmlImage(url);
+    const maxEdge = 1920;
+    const scale = Math.min(
+      1,
+      maxEdge / Math.max(image.naturalWidth, image.naturalHeight),
+    );
+    const width = Math.max(1, Math.round(image.naturalWidth * scale));
+    const height = Math.max(1, Math.round(image.naturalHeight * scale));
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const context = canvas.getContext("2d", { alpha: false });
+    context.fillStyle = "#ffffff";
+    context.fillRect(0, 0, width, height);
+    context.drawImage(image, 0, 0, width, height);
+    const blob = await canvasToJpegBlob(canvas, 0.85);
+    const base = (name || "photo").replace(/\.[^.]+$/, "") || "photo";
+    return new File([blob], `${base}.jpg`, {
+      type: "image/jpeg",
+      lastModified: Date.now(),
+    });
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function fileLooksLikeImage(file) {
+  const type = (file.type || "").toLowerCase();
+  if (type.startsWith("image/")) {
+    return true;
+  }
+  return /\.(jpe?g|png|gif|webp|heic|heif|avif)$/i.test(file.name || "");
+}
+
+async function prepareOutgoingFile(file) {
+  const head = new Uint8Array(await file.slice(0, 64).arrayBuffer());
+  let mime = (file.type || "").toLowerCase().split(";")[0].trim();
+  if (!mime || mime === "application/octet-stream") {
+    mime = sniffMediaMime(head, file.name);
+  }
+  if (mime.startsWith("image/")) {
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const sniffed = sniffMediaMime(bytes.subarray(0, 64), file.name) || mime;
+    if (sniffed === "image/gif") {
+      return new File([bytes], file.name || "animation.gif", {
+        type: "image/gif",
+        lastModified: Date.now(),
+      });
+    }
+    return transcodeImageBytes(bytes, sniffed, file.name);
+  }
+  if (mime.startsWith("video/")) {
+    if ((file.type || "").toLowerCase() === mime) {
+      return file;
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const ext =
+      mime === "video/webm" ? "webm" : mime === "video/quicktime" ? "mov" : "mp4";
+    const base = (file.name || "video").replace(/\.[^.]+$/, "") || "video";
+    return new File([bytes], `${base}.${ext}`, {
+      type: mime,
+      lastModified: Date.now(),
+    });
+  }
+  throw new Error("Please choose a photo or video.");
+}
+
+function buildIncomingAttachment(attachmentMeta, attachmentBytes) {
+  const viewOnce = Boolean(attachmentMeta?.viewOnce);
+  const mimeType = effectiveMime(
+    attachmentBytes,
+    attachmentMeta?.mimeType,
+    attachmentMeta?.name,
+  );
+  return {
+    ...attachmentMeta,
+    mimeType,
+    kind: getAttachmentKind(mimeType),
+    viewOnce,
+    opened: false,
+    openedByPeer: false,
+    bytes: viewOnce ? attachmentBytes : null,
+    downloadUrl: viewOnce
+      ? null
+      : createAttachmentUrl(attachmentBytes, mimeType),
+  };
 }
 
 async function generateKeyPair() {
@@ -594,15 +1090,28 @@ function createAttachmentMeta({ name, mimeType, size, viewOnce = false }) {
   };
 }
 
-function buildTextSignaturePayload(plaintext) {
-  return JSON.stringify({
+function buildTextSignaturePayload(plaintext, reply = null) {
+  const payload = {
     msgType: "text",
     text: plaintext,
-  });
+  };
+  if (reply) {
+    payload.reply = {
+      msgId: reply.msgId,
+      who: reply.who,
+      snippet: reply.snippet,
+    };
+  }
+  return JSON.stringify(payload);
 }
 
-function buildAttachmentSignaturePayload(attachmentMeta, ciphertext, iv) {
-  return JSON.stringify({
+function buildAttachmentSignaturePayload(
+  attachmentMeta,
+  ciphertext,
+  iv,
+  replyCipher = null,
+) {
+  const payload = {
     msgType: "attachment",
     name: attachmentMeta.name,
     mimeType: attachmentMeta.mimeType,
@@ -611,7 +1120,12 @@ function buildAttachmentSignaturePayload(attachmentMeta, ciphertext, iv) {
     viewOnce: Boolean(attachmentMeta.viewOnce),
     ciphertext,
     iv,
-  });
+  };
+  if (replyCipher?.ciphertext && replyCipher?.iv) {
+    payload.replyCiphertext = replyCipher.ciphertext;
+    payload.replyIv = replyCipher.iv;
+  }
+  return JSON.stringify(payload);
 }
 
 function createAttachmentUrl(bytes, mimeType) {
@@ -650,12 +1164,12 @@ function updateNotificationUI() {
     return;
   }
   if (Notification.permission === "granted") {
-    notificationsBtnEl.disabled = true;
-    notificationsBtnEl.title = "Notifications enabled";
+    notificationsBtnEl.disabled = false;
+    notificationsBtnEl.title = "Notifications are on. Tap to send a test.";
     return;
   }
   if (Notification.permission === "denied") {
-    notificationsBtnEl.disabled = true;
+    notificationsBtnEl.disabled = false;
     notificationsBtnEl.title = "Notifications are blocked";
     return;
   }
@@ -663,12 +1177,80 @@ function updateNotificationUI() {
   notificationsBtnEl.title = "Enable notifications";
 }
 
+function serviceWorkerRegistration() {
+  if (!("serviceWorker" in navigator)) {
+    return Promise.resolve(null);
+  }
+  return Promise.race([
+    navigator.serviceWorker.ready.catch(() => null),
+    new Promise((resolve) => {
+      window.setTimeout(() => resolve(null), 2500);
+    }),
+  ]);
+}
+
+async function showSystemNotification(title, body, tag) {
+  const options = {
+    body,
+    tag,
+    icon: "/icon-192.png",
+    badge: "/icon-192.png",
+  };
+  try {
+    const registration = await serviceWorkerRegistration();
+    if (registration) {
+      await registration.showNotification(title, options);
+      return true;
+    }
+  } catch (error) {
+    console.warn("Service worker notification failed", error);
+  }
+  try {
+    const notification = new Notification(title, options);
+    notification.onclick = () => {
+      window.focus();
+      notification.close();
+    };
+    return true;
+  } catch (error) {
+    console.warn("Notification failed", error);
+    return false;
+  }
+}
+
 async function requestNotifications() {
   if (!notificationsSupported()) {
+    showToast("This browser can't show notifications.", "error");
     return;
   }
-  await Notification.requestPermission();
+  if (isIosDevice() && !isStandaloneDisplay()) {
+    showToast(
+      "On iPhone, add E2EE Chat to your Home Screen, then turn notifications on.",
+      "error",
+    );
+    return;
+  }
+  let permission = Notification.permission;
+  if (permission === "default") {
+    permission = await Notification.requestPermission();
+  }
   updateNotificationUI();
+  if (permission !== "granted") {
+    showToast(
+      "Notifications are blocked. Allow them in the browser site settings.",
+      "error",
+    );
+    return;
+  }
+  const shown = await showSystemNotification(
+    "E2EE Chat",
+    "Notifications are on for this device.",
+    "e2ee-notify-test",
+  );
+  showToast(
+    shown ? "Notifications are on." : "Couldn't show a notification.",
+    shown ? "info" : "error",
+  );
 }
 
 function maybeShowNotification(title, body, tag, conversationKey) {
@@ -682,17 +1264,14 @@ function maybeShowNotification(title, body, tag, conversationKey) {
   if (viewingThisChat) {
     return;
   }
-  const notification = new Notification(title, { body, tag });
-  notification.onclick = () => {
-    window.focus();
-    notification.close();
-  };
+  void showSystemNotification(title, body, tag);
 }
 
 function setComposerEnabled(enabled) {
   msgInputEl.disabled = !enabled;
   sendBtnEl.disabled = !enabled;
   attachBtnEl.disabled = !enabled;
+  attachmentInputEl.disabled = !enabled;
 }
 
 function resizeComposer() {
@@ -760,22 +1339,45 @@ function closeLightbox() {
   lightboxBodyEl.replaceChildren();
 }
 
-function openLightbox(url, kind, name) {
+async function openLightbox(url, kind, name) {
   lightboxBodyEl.replaceChildren();
+  lightboxEl.hidden = false;
   if (kind === "video") {
     const video = document.createElement("video");
     video.src = url;
     video.controls = true;
     video.autoplay = true;
     video.playsInline = true;
+    video.setAttribute("playsinline", "");
+    video.setAttribute("webkit-playsinline", "");
+    video.addEventListener("error", () => {
+      showToast("This video can't play on this phone.", "error");
+    });
     lightboxBodyEl.appendChild(video);
-  } else {
-    const image = document.createElement("img");
-    image.src = url;
-    image.alt = name || "Photo";
-    lightboxBodyEl.appendChild(image);
+    const play = video.play();
+    if (play) {
+      play.catch(() => {});
+    }
+    return;
   }
-  lightboxEl.hidden = false;
+  try {
+    const image = await loadHtmlImage(url);
+    if (lightboxEl.hidden) {
+      return;
+    }
+    const frame = viewportBox();
+    const canvas = drawContainCanvas(
+      image,
+      Math.min(frame.width * 0.96, 1100),
+      Math.max(120, frame.height - 96),
+    );
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", name || "Photo");
+    lightboxBodyEl.replaceChildren(canvas);
+  } catch (error) {
+    lightboxEl.hidden = true;
+    showToast(error.message || "Could not open that photo.", "error");
+  }
 }
 
 function consumeViewOnce() {
@@ -783,7 +1385,9 @@ function consumeViewOnce() {
     return;
   }
   const { message, url } = viewOnceOpen;
-  URL.revokeObjectURL(url);
+  if (url) {
+    URL.revokeObjectURL(url);
+  }
   if (message.attachment) {
     message.attachment.opened = true;
     message.attachment.bytes = null;
@@ -805,37 +1409,82 @@ function consumeViewOnce() {
   refreshMessageAttachment(message);
 }
 
-function openViewOnce(message) {
+function showViewOnceError(text) {
+  viewOnceBodyEl.replaceChildren();
+  const note = document.createElement("p");
+  note.className = "view-once-error";
+  note.textContent = text;
+  viewOnceBodyEl.appendChild(note);
+}
+
+async function openViewOnce(message) {
   const attachment = message.attachment;
-  if (!attachment || attachment.opened || !attachment.bytes) {
+  if (!attachment || attachment.opened || !attachment.bytes || viewOnceOpen) {
     return;
   }
-  const url = createAttachmentUrl(attachment.bytes, attachment.mimeType);
+  const mime = effectiveMime(
+    attachment.bytes,
+    attachment.mimeType,
+    attachment.name,
+  );
+  attachment.mimeType = mime;
+  attachment.kind = getAttachmentKind(mime);
+  const url = createAttachmentUrl(attachment.bytes, mime);
   viewOnceOpen = { message, url };
   viewOnceBodyEl.replaceChildren();
+  viewOnceViewerEl.hidden = false;
   if (attachment.kind === "video") {
     const video = document.createElement("video");
     video.src = url;
     video.controls = true;
     video.autoplay = true;
     video.playsInline = true;
+    video.setAttribute("playsinline", "");
+    video.setAttribute("webkit-playsinline", "");
     video.controlsList = "nodownload nofullscreen noremoteplayback";
     video.disablePictureInPicture = true;
     video.disableRemotePlayback = true;
     video.addEventListener("ended", consumeViewOnce);
-    video.addEventListener("pause", () => {
-      if (document.hidden) {
-        consumeViewOnce();
-      }
+    video.addEventListener("error", () => {
+      showViewOnceError(
+        "This video can't play on this phone. Ask them to send it again.",
+      );
     });
     viewOnceBodyEl.appendChild(video);
-  } else {
-    const image = document.createElement("img");
-    image.src = url;
-    image.alt = "View once photo";
-    viewOnceBodyEl.appendChild(image);
+    const play = video.play();
+    if (play) {
+      play.catch(() => {});
+    }
+    return;
   }
-  viewOnceViewerEl.hidden = false;
+  try {
+    const image = await loadHtmlImage(url);
+    if (!viewOnceOpen || viewOnceOpen.message !== message) {
+      URL.revokeObjectURL(url);
+      return;
+    }
+    const frame = viewportBox();
+    const canvas = drawContainCanvas(
+      image,
+      Math.min(frame.width, 1100),
+      Math.max(120, frame.height - 96),
+    );
+    canvas.className = "view-once-canvas";
+    canvas.setAttribute("role", "img");
+    canvas.setAttribute("aria-label", "View once photo");
+    viewOnceBodyEl.replaceChildren(canvas);
+    URL.revokeObjectURL(url);
+    viewOnceOpen.url = null;
+    attachment.bytes = null;
+  } catch (error) {
+    if (!viewOnceOpen || viewOnceOpen.message !== message) {
+      return;
+    }
+    showViewOnceError(
+      error.message ||
+        "This photo can't be shown on this phone. Ask them to send it again.",
+    );
+  }
 }
 
 function refreshMessageAttachment(message) {
@@ -921,39 +1570,666 @@ function createAttachmentCard(message) {
 }
 
 function appendMediaPreview(wrapper, attachment) {
-  if (!attachment.downloadUrl) {
+  if (!attachment.downloadUrl && !attachment.bytes) {
     return;
   }
   if (attachment.kind === "image") {
-    const image = document.createElement("img");
-    image.className = "attachment-preview";
-    image.src = attachment.downloadUrl;
-    image.alt = attachment.name;
-    image.draggable = false;
-    image.addEventListener("click", () =>
-      openLightbox(attachment.downloadUrl, "image", attachment.name),
-    );
-    wrapper.appendChild(image);
+    const frame = document.createElement("button");
+    frame.type = "button";
+    frame.className = "attachment-canvas-btn";
+    const canvas = document.createElement("canvas");
+    canvas.className = "attachment-canvas";
+    frame.appendChild(canvas);
+    wrapper.appendChild(frame);
+    if (!attachment.downloadUrl) {
+      attachment.downloadUrl = createAttachmentUrl(
+        attachment.bytes,
+        attachment.mimeType,
+      );
+    }
+    const url = attachment.downloadUrl;
+    frame.addEventListener("click", (event) => {
+      event.stopPropagation();
+      void openLightbox(url, "image", attachment.name);
+    });
+    void loadHtmlImage(url)
+      .then((image) => {
+        if (!canvas.isConnected) {
+          return;
+        }
+        const painted = drawContainCanvas(image, 960, 960);
+        canvas.width = painted.width;
+        canvas.height = painted.height;
+        canvas.getContext("2d").drawImage(painted, 0, 0);
+      })
+      .catch(() => {
+        if (!frame.isConnected) {
+          return;
+        }
+        frame.remove();
+        const note = document.createElement("div");
+        note.className = "attachment-meta";
+        note.textContent = "This photo can't be shown on this phone.";
+        wrapper.appendChild(note);
+      });
     return;
   }
-  if (attachment.kind === "video") {
+  if (attachment.kind === "video" && attachment.downloadUrl) {
     const video = document.createElement("video");
     video.className = "attachment-preview";
     video.src = attachment.downloadUrl;
     video.controls = true;
     video.playsInline = true;
+    video.setAttribute("playsinline", "");
+    video.setAttribute("webkit-playsinline", "");
     video.preload = "metadata";
     video.controlsList = "nodownload noremoteplayback";
     video.disablePictureInPicture = true;
+    video.addEventListener("error", () => {
+      const note = document.createElement("div");
+      note.className = "attachment-meta";
+      note.textContent = "This video can't play on this phone.";
+      wrapper.appendChild(note);
+    });
     wrapper.appendChild(video);
   }
 }
 
+function viewportBox() {
+  const viewport = window.visualViewport;
+  const innerHeight = window.innerHeight;
+  const innerWidth = window.innerWidth;
+  const height = Math.min(innerHeight, viewport?.height || innerHeight);
+  const top = Math.max(
+    0,
+    Math.min(viewport?.offsetTop || 0, innerHeight - height),
+  );
+  return {
+    width: Math.min(innerWidth, viewport?.width || innerWidth),
+    height,
+    top,
+  };
+}
+
+function bindVisualViewport() {
+  let lastHeight = 0;
+  let frame = 0;
+  const apply = () => {
+    const box = viewportBox();
+    const root = document.documentElement;
+    root.style.setProperty("--vv-top", `${Math.round(box.top)}px`);
+    root.style.setProperty("--vv-height", `${Math.round(box.height)}px`);
+    const keyboardOpened = lastHeight > 0 && box.height < lastHeight - 40;
+    lastHeight = box.height;
+    if (keyboardOpened && document.activeElement === msgInputEl) {
+      stickToBottom = true;
+      chatEl.scrollTop = chatEl.scrollHeight;
+    }
+  };
+  const schedule = () => {
+    apply();
+    window.cancelAnimationFrame(frame);
+    frame = window.requestAnimationFrame(apply);
+  };
+  schedule();
+  window.visualViewport?.addEventListener("resize", schedule);
+  window.visualViewport?.addEventListener("scroll", schedule);
+  window.addEventListener("resize", schedule);
+  window.addEventListener("orientationchange", () => {
+    window.setTimeout(schedule, 50);
+    window.setTimeout(schedule, 300);
+  });
+  if (typeof ResizeObserver === "function") {
+    const observer = new ResizeObserver(schedule);
+    observer.observe(document.documentElement);
+  }
+  msgInputEl.addEventListener("focus", () => {
+    schedule();
+    window.setTimeout(schedule, 60);
+    window.setTimeout(schedule, 240);
+  });
+  // Some phones change the visible height without a resize event.
+  window.setInterval(() => {
+    const box = viewportBox();
+    const root = document.documentElement;
+    const nextTop = `${Math.round(box.top)}px`;
+    const nextHeight = `${Math.round(box.height)}px`;
+    if (
+      root.style.getPropertyValue("--vv-top") !== nextTop ||
+      root.style.getPropertyValue("--vv-height") !== nextHeight
+    ) {
+      schedule();
+    }
+  }, 250);
+}
+
+function isEmojiToken(value) {
+  if (typeof value !== "string") {
+    return false;
+  }
+  const trimmed = value.trim();
+  if (!trimmed || [...trimmed].length > 32) {
+    return false;
+  }
+  if (QUICK_REACTIONS.includes(trimmed)) {
+    return true;
+  }
+  if (/\p{L}|\p{N}/u.test(trimmed)) {
+    return false;
+  }
+  if (!/\p{Extended_Pictographic}/u.test(trimmed)) {
+    return false;
+  }
+  if (typeof Intl !== "undefined" && Intl.Segmenter) {
+    const parts = [
+      ...new Intl.Segmenter(undefined, { granularity: "grapheme" }).segment(
+        trimmed,
+      ),
+    ];
+    if (parts.length !== 1) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function normalizeReply(reply) {
+  if (!reply || typeof reply.msgId !== "string" || !reply.msgId.trim()) {
+    return null;
+  }
+  const msgId = reply.msgId.trim().slice(0, 80);
+  if (!msgId) {
+    return null;
+  }
+  return {
+    msgId,
+    who: String(reply.who || "Message").slice(0, 40),
+    snippet: String(reply.snippet || "Message").slice(0, 140),
+  };
+}
+
+function encodeTextBody(text, reply) {
+  const cleanReply = normalizeReply(reply);
+  if (!cleanReply) {
+    return text;
+  }
+  return (
+    TEXT_ENVELOPE_PREFIX +
+    JSON.stringify({
+      text,
+      reply: cleanReply,
+    })
+  );
+}
+
+function decodeTextBody(plaintext) {
+  if (typeof plaintext !== "string" || !plaintext.startsWith(TEXT_ENVELOPE_PREFIX)) {
+    return { text: plaintext, reply: null };
+  }
+  try {
+    const parsed = JSON.parse(plaintext.slice(TEXT_ENVELOPE_PREFIX.length));
+    if (!parsed || typeof parsed.text !== "string") {
+      return { text: plaintext, reply: null };
+    }
+    return { text: parsed.text, reply: normalizeReply(parsed.reply) };
+  } catch {
+    return { text: plaintext, reply: null };
+  }
+}
+
+async function readReplyCipher(aesKey, replyCiphertext, replyIv) {
+  if (!aesKey || !replyCiphertext || !replyIv) {
+    return null;
+  }
+  try {
+    const text = await decrypt(aesKey, replyCiphertext, replyIv);
+    return normalizeReply(JSON.parse(text));
+  } catch {
+    return null;
+  }
+}
+
+function currentReply() {
+  const key = getActiveConversationKey();
+  if (!replyDraft || replyDraft.conversationKey !== key) {
+    return null;
+  }
+  return normalizeReply(replyDraft);
+}
+
+function clearReplyDraft() {
+  replyDraft = null;
+  if (!editingMessage && composerContextEl) {
+    composerContextEl.hidden = true;
+  }
+}
+
+function showComposerContext(label, text) {
+  composerContextLabelEl.textContent = label;
+  composerContextTextEl.textContent = text;
+  composerContextEl.hidden = false;
+}
+
+function closeReactionPickers() {
+  for (const el of chatEl.querySelectorAll(".msg.is-picker-open")) {
+    el.classList.remove("is-picker-open");
+  }
+}
+
+function exitSelection() {
+  selectionMode = false;
+  selectedKeys.clear();
+  conversationEl.classList.remove("is-selecting");
+  selectBarEl.hidden = true;
+  for (const el of chatEl.querySelectorAll(".msg.is-selected")) {
+    el.classList.remove("is-selected");
+  }
+}
+
+function leaveComposerMode() {
+  if (editingMessage) {
+    msgInputEl.value = draftBeforeEdit ?? "";
+    draftBeforeEdit = null;
+    editingMessage = null;
+    resizeComposer();
+  }
+  replyDraft = null;
+  composerContextEl.hidden = true;
+  exitSelection();
+  closeReactionPickers();
+}
+
+function canEdit(message) {
+  return Boolean(
+    message &&
+      message.type === "sent" &&
+      !message.attachment &&
+      typeof message.text === "string" &&
+      message.text &&
+      message.msgId &&
+      Date.now() - message.timestamp < EDIT_WINDOW_MS,
+  );
+}
+
+function canReact(message) {
+  if (!message?.msgId || !message.messageKey) {
+    return false;
+  }
+  if (message.type !== "sent" && message.type !== "received") {
+    return false;
+  }
+  if (message.conversationKey?.startsWith("peer:")) {
+    return Boolean(message.peerId);
+  }
+  if (message.conversationKey?.startsWith("group:")) {
+    return Boolean(message.senderId);
+  }
+  return false;
+}
+
+function startReply(message) {
+  if (!message?.msgId) {
+    return;
+  }
+  if (editingMessage) {
+    msgInputEl.value = draftBeforeEdit ?? "";
+    draftBeforeEdit = null;
+    editingMessage = null;
+    resizeComposer();
+  }
+  replyDraft = {
+    msgId: message.msgId,
+    who: message.type === "sent" ? "You" : message.who || "Message",
+    snippet: snippetFor(message).slice(0, 140) || "Message",
+    conversationKey: message.conversationKey,
+  };
+  showComposerContext(replyDraft.who, replyDraft.snippet);
+  closeReactionPickers();
+  msgInputEl.focus();
+}
+
+function startEdit(message) {
+  if (!canEdit(message)) {
+    showToast("You can edit a message for 2 minutes after sending.");
+    return;
+  }
+  if (!editingMessage) {
+    draftBeforeEdit = msgInputEl.value;
+  }
+  editingMessage = message;
+  replyDraft = null;
+  msgInputEl.value = message.text;
+  resizeComposer();
+  showComposerContext("Edit message", "You can change this for 2 minutes.");
+  closeReactionPickers();
+  msgInputEl.focus();
+}
+
+function updateSelectionUi() {
+  const count = selectedKeys.size;
+  selectCountEl.textContent = count === 1 ? "1 selected" : `${count} selected`;
+  selectDeleteEl.disabled = count === 0;
+  for (const message of messageRegistry.values()) {
+    message.el?.classList.toggle(
+      "is-selected",
+      selectedKeys.has(message.messageKey),
+    );
+  }
+}
+
+function enterSelection(message) {
+  if (!message || message.type !== "sent" || !message.messageKey) {
+    showToast("You can only delete messages you sent.");
+    return;
+  }
+  selectionMode = true;
+  selectedKeys.clear();
+  selectedKeys.add(message.messageKey);
+  conversationEl.classList.add("is-selecting");
+  selectBarEl.hidden = false;
+  closeReactionPickers();
+  updateSelectionUi();
+}
+
+function toggleMessageSelection(message) {
+  if (!selectionMode) {
+    return;
+  }
+  if (message.type !== "sent" || !message.messageKey) {
+    showToast("You can only delete messages you sent.");
+    return;
+  }
+  if (selectedKeys.has(message.messageKey)) {
+    selectedKeys.delete(message.messageKey);
+  } else {
+    selectedKeys.add(message.messageKey);
+  }
+  if (selectedKeys.size === 0) {
+    exitSelection();
+    return;
+  }
+  updateSelectionUi();
+}
+
+function findConversationMessage(conversationKey, msgId) {
+  const conv = conversations.get(conversationKey);
+  if (!conv || !msgId) {
+    return null;
+  }
+  return conv.messages.find((message) => message.msgId === msgId) || null;
+}
+
+function applyMessageEdit(message, text) {
+  message.text = text;
+  message.edited = true;
+  if (message.textEl) {
+    message.textEl.textContent = text;
+  }
+  if (message.editedEl) {
+    message.editedEl.hidden = false;
+  }
+  const conv = conversations.get(message.conversationKey);
+  if (conv?.lastMessage === message) {
+    renderPeerList();
+    renderGroupList();
+  }
+}
+
+function removeMessage(message) {
+  const conv = conversations.get(message.conversationKey);
+  if (conv) {
+    conv.messages = conv.messages.filter((item) => item !== message);
+    if (conv.lastMessage === message) {
+      conv.lastMessage = conv.messages[conv.messages.length - 1] || null;
+    }
+  }
+  if (message.messageKey) {
+    messageRegistry.delete(message.messageKey);
+    selectedKeys.delete(message.messageKey);
+  }
+  if (message.msgId) {
+    messageStates.delete(message.msgId);
+  }
+  if (editingMessage === message) {
+    editingMessage = null;
+    draftBeforeEdit = null;
+    composerContextEl.hidden = true;
+    msgInputEl.value = "";
+    resizeComposer();
+  }
+  if (replyDraft?.msgId === message.msgId) {
+    clearReplyDraft();
+  }
+  if (getActiveConversationKey() === message.conversationKey) {
+    renderActiveConversation();
+  }
+  renderPeerList();
+  renderGroupList();
+}
+
+function scrollToMessage(msgId) {
+  const target = chatEl.querySelector(`[data-msg-id="${CSS.escape(msgId)}"]`);
+  if (!target) {
+    showToast("That message is not on this screen.");
+    return;
+  }
+  target.scrollIntoView({ block: "center", behavior: "smooth" });
+  target.classList.add("msg-flash");
+  window.setTimeout(() => target.classList.remove("msg-flash"), 1200);
+}
+
+async function encryptForMessage(message, plaintext) {
+  if (message.conversationKey?.startsWith("group:")) {
+    const groupId = message.conversationKey.slice("group:".length);
+    const state = await ensureLocalSenderKeyForGroup(groupId);
+    if (!state?.mySenderKey || !state.mySenderKeyId) {
+      throw new Error("Group key is not ready.");
+    }
+    const packed = await encrypt(state.mySenderKey, plaintext);
+    return { groupId, state, ...packed };
+  }
+  const theirKey = peerKeys[message.peerId];
+  if (!theirKey) {
+    throw new Error("That person is not connected.");
+  }
+  const sharedKey = await deriveSharedKey(myKeyPair.privateKey, theirKey);
+  const packed = await encrypt(sharedKey, plaintext);
+  return { peerId: message.peerId, ...packed };
+}
+
+async function emitEdit(message, text) {
+  const inner = JSON.stringify({ targetMsgId: message.msgId, text });
+  const packed = await encryptForMessage(message, inner);
+  if (packed.groupId) {
+    const eventId = generateMsgId();
+    const signature = await signMessage(
+      mySigningKeyPair.privateKey,
+      buildGroupMessageSignaturePayload({
+        groupId: packed.groupId,
+        keyId: packed.state.mySenderKeyId,
+        msgId: eventId,
+        msgType: "edit",
+        ciphertext: packed.ciphertext,
+        iv: packed.iv,
+      }),
+    );
+    socket.emit("send-group-message", {
+      groupId: packed.groupId,
+      keyId: packed.state.mySenderKeyId,
+      msgType: "edit",
+      ciphertext: packed.ciphertext,
+      iv: packed.iv,
+      targetMsgId: message.msgId,
+      senderSigningKey: mySigningPublicKeyJwk,
+      signature,
+      msgId: eventId,
+    });
+    return;
+  }
+  const signature = await signMessage(
+    mySigningKeyPair.privateKey,
+    JSON.stringify({
+      msgType: "edit",
+      targetMsgId: message.msgId,
+      text,
+    }),
+  );
+  socket.emit("send-message", {
+    to: packed.peerId,
+    msgType: "edit",
+    ciphertext: packed.ciphertext,
+    iv: packed.iv,
+    targetMsgId: message.msgId,
+    senderPublicKey: myPublicKeyJwk,
+    senderSigningKey: mySigningPublicKeyJwk,
+    signature,
+    msgId: generateMsgId(),
+  });
+}
+
+async function emitDelete(message) {
+  const inner = JSON.stringify({ targetMsgId: message.msgId });
+  const packed = await encryptForMessage(message, inner);
+  if (packed.groupId) {
+    const eventId = generateMsgId();
+    const signature = await signMessage(
+      mySigningKeyPair.privateKey,
+      buildGroupMessageSignaturePayload({
+        groupId: packed.groupId,
+        keyId: packed.state.mySenderKeyId,
+        msgId: eventId,
+        msgType: "delete",
+        ciphertext: packed.ciphertext,
+        iv: packed.iv,
+      }),
+    );
+    socket.emit("send-group-message", {
+      groupId: packed.groupId,
+      keyId: packed.state.mySenderKeyId,
+      msgType: "delete",
+      ciphertext: packed.ciphertext,
+      iv: packed.iv,
+      targetMsgId: message.msgId,
+      senderSigningKey: mySigningPublicKeyJwk,
+      signature,
+      msgId: eventId,
+    });
+    return;
+  }
+  const signature = await signMessage(
+    mySigningKeyPair.privateKey,
+    JSON.stringify({
+      msgType: "delete",
+      targetMsgId: message.msgId,
+      text: "",
+    }),
+  );
+  socket.emit("send-message", {
+    to: packed.peerId,
+    msgType: "delete",
+    ciphertext: packed.ciphertext,
+    iv: packed.iv,
+    targetMsgId: message.msgId,
+    senderPublicKey: myPublicKeyJwk,
+    senderSigningKey: mySigningPublicKeyJwk,
+    signature,
+    msgId: generateMsgId(),
+  });
+}
+
+async function deleteMessages(messages) {
+  let offline = false;
+  for (const message of messages) {
+    if (!message || message.type !== "sent") {
+      continue;
+    }
+    try {
+      await emitDelete(message);
+      if (
+        message.conversationKey?.startsWith("peer:") &&
+        message.peerId &&
+        !visiblePeerIds.includes(message.peerId)
+      ) {
+        offline = true;
+      }
+    } catch (error) {
+      offline = true;
+      showToast(
+        error.message || "Removed here. The other device may still show it.",
+      );
+    }
+    removeMessage(message);
+  }
+  if (offline) {
+    showToast(
+      "Deleted here. An offline device still has it until that chat closes.",
+    );
+  }
+}
+
+function applyIncomingControl({ msgType, from, conversationKey, parsed }) {
+  const message = findConversationMessage(conversationKey, parsed.targetMsgId);
+  if (!message || message.senderId !== from) {
+    return;
+  }
+  if (msgType === "delete") {
+    removeMessage(message);
+    return;
+  }
+  if (typeof parsed.text !== "string" || !parsed.text.trim()) {
+    return;
+  }
+  if (message.attachment) {
+    return;
+  }
+  if (Date.now() - message.timestamp > EDIT_WINDOW_MS + EDIT_GRACE_MS) {
+    return;
+  }
+  applyMessageEdit(message, parsed.text);
+}
+
+function parseControlPayload(payloadText) {
+  const parsed = JSON.parse(payloadText);
+  if (
+    !parsed ||
+    typeof parsed.targetMsgId !== "string" ||
+    !parsed.targetMsgId.trim() ||
+    parsed.targetMsgId.length > 80
+  ) {
+    throw new Error("Invalid update");
+  }
+  return parsed;
+}
+
 function createReactionChip(emoji, label) {
-  const chip = document.createElement("span");
+  const chip = document.createElement("button");
+  chip.type = "button";
   chip.className = "reaction-chip";
   chip.textContent = `${emoji} ${label}`;
   return chip;
+}
+
+function reactionLabel(authors) {
+  const mine = authors.includes(socket.id);
+  const names = authors
+    .filter((id) => id !== socket.id)
+    .map((id) => getDisplayName(id));
+  if (mine && names.length === 0) {
+    return "you";
+  }
+  if (mine && names.length === 1) {
+    return `you, ${names[0]}`;
+  }
+  if (mine) {
+    return `you +${names.length}`;
+  }
+  if (names.length === 1) {
+    return names[0];
+  }
+  if (names.length === 2) {
+    return `${names[0]}, ${names[1]}`;
+  }
+  return String(names.length);
 }
 
 function renderReactionState(message) {
@@ -961,25 +2237,46 @@ function renderReactionState(message) {
     return;
   }
   message.reactionStripEl.replaceChildren();
-  if (message.localReaction) {
-    message.reactionStripEl.appendChild(
-      createReactionChip(message.localReaction, "you"),
-    );
+  const buckets = new Map();
+  for (const [authorId, emoji] of message.reactions || []) {
+    if (!emoji) {
+      continue;
+    }
+    if (!buckets.has(emoji)) {
+      buckets.set(emoji, []);
+    }
+    buckets.get(emoji).push(authorId);
   }
-  if (message.remoteReaction) {
-    message.reactionStripEl.appendChild(
-      createReactionChip(message.remoteReaction, getDisplayName(message.peerId)),
-    );
+  const mine = message.reactions?.get(socket.id) || null;
+  for (const [emoji, authors] of buckets) {
+    const chip = createReactionChip(emoji, reactionLabel(authors));
+    chip.addEventListener("click", (event) => {
+      event.stopPropagation();
+      if (authors.includes(socket.id)) {
+        toggleReaction(message.messageKey, emoji);
+      }
+    });
+    message.reactionStripEl.appendChild(chip);
   }
   for (const button of message.reactionButtons || []) {
-    button.classList.toggle(
-      "active",
-      message.localReaction === button.dataset.emoji,
-    );
+    button.classList.toggle("active", mine === button.dataset.emoji);
   }
 }
 
 function emitReaction(message, emoji, action) {
+  if (message.conversationKey?.startsWith("group:")) {
+    socket.emit("group-message-reaction", {
+      groupId: message.conversationKey.slice("group:".length),
+      msgId: message.msgId,
+      senderId: message.senderId,
+      emoji,
+      action,
+    });
+    return;
+  }
+  if (!message.peerId) {
+    return;
+  }
   socket.emit("message-reaction", {
     to: message.peerId,
     msgId: message.msgId,
@@ -990,36 +2287,99 @@ function emitReaction(message, emoji, action) {
 
 function toggleReaction(messageKey, emoji) {
   const message = messageRegistry.get(messageKey);
-  if (!message) {
+  const clean = typeof emoji === "string" ? emoji.trim() : "";
+  if (!message || !isEmojiToken(clean)) {
+    if (clean) {
+      showToast("Type one emoji from your keyboard.");
+    }
     return;
   }
-  if (message.localReaction === emoji) {
-    message.localReaction = null;
-    emitReaction(message, emoji, "remove");
-    renderReactionState(message);
-    return;
+  if (!message.reactions) {
+    message.reactions = new Map();
   }
-  if (message.localReaction) {
-    emitReaction(message, message.localReaction, "remove");
+  const current = message.reactions.get(socket.id) || null;
+  if (current === clean) {
+    message.reactions.delete(socket.id);
+    emitReaction(message, clean, "remove");
+  } else {
+    if (current) {
+      emitReaction(message, current, "remove");
+    }
+    message.reactions.set(socket.id, clean);
+    emitReaction(message, clean, "add");
   }
-  message.localReaction = emoji;
-  emitReaction(message, emoji, "add");
   renderReactionState(message);
+}
+
+function applyRemoteReaction(message, from, emoji, action) {
+  if (!message || !from) {
+    return;
+  }
+  if (!message.reactions) {
+    message.reactions = new Map();
+  }
+  const clean = typeof emoji === "string" ? emoji.trim() : "";
+  if (action === "remove" || !isEmojiToken(clean)) {
+    message.reactions.delete(from);
+  } else {
+    message.reactions.set(from, clean);
+  }
+  renderReactionState(message);
+}
+
+function createReplyQuote(reply) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "reply-quote";
+  const who = document.createElement("div");
+  who.className = "reply-quote-who";
+  who.textContent = reply.who || "Message";
+  const text = document.createElement("div");
+  text.className = "reply-quote-text";
+  text.textContent = reply.snippet || "Message";
+  button.append(who, text);
+  button.addEventListener("click", (event) => {
+    event.stopPropagation();
+    scrollToMessage(reply.msgId);
+  });
+  return button;
+}
+
+function createMessageAction(label, className, onClick) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "reaction-btn reaction-action " + className;
+  button.textContent = label;
+  button.addEventListener("click", (event) => {
+    event.stopPropagation();
+    onClick();
+  });
+  return button;
 }
 
 function createMessageEl(message) {
   const messageEl = document.createElement("div");
   messageEl.className = "msg msg-" + message.type;
+  if (message.msgId) {
+    messageEl.dataset.msgId = message.msgId;
+  }
+  if (selectionMode && selectedKeys.has(message.messageKey)) {
+    messageEl.classList.add("is-selected");
+  }
   message.el = messageEl;
 
   const bubble = document.createElement("div");
   bubble.className = "bubble";
 
-  if (message.type === "received" && selectedGroupId) {
+  if (message.type === "received" && message.conversationKey?.startsWith("group:")) {
     const whoEl = document.createElement("div");
     whoEl.className = "who";
     whoEl.textContent = message.who;
     bubble.appendChild(whoEl);
+  }
+
+  if (message.reply) {
+    bubble.appendChild(createReplyQuote(message.reply));
   }
 
   if (message.attachment) {
@@ -1031,11 +2391,18 @@ function createMessageEl(message) {
     const textEl = document.createElement("div");
     textEl.className = "bubble-text";
     textEl.textContent = message.text;
+    message.textEl = textEl;
     bubble.appendChild(textEl);
   }
 
   const meta = document.createElement("div");
   meta.className = "bubble-meta";
+  const editedEl = document.createElement("span");
+  editedEl.className = "edited-label";
+  editedEl.textContent = "edited";
+  editedEl.hidden = !message.edited;
+  message.editedEl = editedEl;
+  meta.appendChild(editedEl);
   const timeEl = document.createElement("span");
   timeEl.textContent = formatTime(message.timestamp);
   meta.appendChild(timeEl);
@@ -1056,41 +2423,77 @@ function createMessageEl(message) {
   }
 
   bubble.appendChild(meta);
+
+  message.reactionButtons = [];
+  if (message.type === "sent" || message.type === "received") {
+    const picker = document.createElement("div");
+    picker.className = "reaction-picker";
+    picker.addEventListener("click", (event) => event.stopPropagation());
+    if (canReact(message)) {
+      for (const emoji of QUICK_REACTIONS) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "reaction-btn";
+        button.dataset.emoji = emoji;
+        button.textContent = emoji;
+        button.setAttribute("aria-label", `React ${emoji}`);
+        button.addEventListener("click", (event) => {
+          event.stopPropagation();
+          toggleReaction(message.messageKey, emoji);
+        });
+        picker.appendChild(button);
+        message.reactionButtons.push(button);
+      }
+    }
+    if (message.msgId) {
+      picker.appendChild(
+        createMessageAction("Reply", "", () => startReply(message)),
+      );
+    }
+    if (message.type === "sent" && !message.attachment) {
+      picker.appendChild(
+        createMessageAction("Edit", "", () => startEdit(message)),
+      );
+    }
+    if (message.type === "sent") {
+      picker.appendChild(
+        createMessageAction("Select", "", () => enterSelection(message)),
+      );
+      picker.appendChild(
+        createMessageAction("Delete", "", () => {
+          closeReactionPickers();
+          void deleteMessages([message]);
+        }),
+      );
+    }
+    messageEl.appendChild(picker);
+    messageEl.addEventListener("click", (event) => {
+      if (
+        event.target.closest(
+          "button, a, input, textarea, video, canvas, .reply-quote",
+        )
+      ) {
+        return;
+      }
+      if (selectionMode) {
+        toggleMessageSelection(message);
+        return;
+      }
+      const open = messageEl.classList.contains("is-picker-open");
+      closeReactionPickers();
+      if (!open) {
+        messageEl.classList.add("is-picker-open");
+        messageEl.scrollIntoView({ block: "nearest" });
+      }
+    });
+  }
+
   messageEl.appendChild(bubble);
 
   const reactionStripEl = document.createElement("div");
   reactionStripEl.className = "reaction-strip";
   message.reactionStripEl = reactionStripEl;
   messageEl.appendChild(reactionStripEl);
-
-  message.reactionButtons = [];
-  if (
-    message.type === "received" &&
-    message.peerId &&
-    message.msgId &&
-    message.messageKey &&
-    message.conversationKey?.startsWith("peer:")
-  ) {
-    const picker = document.createElement("div");
-    picker.className = "reaction-picker";
-    for (const emoji of QUICK_REACTIONS) {
-      const button = document.createElement("button");
-      button.type = "button";
-      button.className = "reaction-btn";
-      button.dataset.emoji = emoji;
-      button.textContent = emoji;
-      button.addEventListener("click", (event) => {
-        event.stopPropagation();
-        toggleReaction(message.messageKey, emoji);
-      });
-      picker.appendChild(button);
-      message.reactionButtons.push(button);
-    }
-    messageEl.appendChild(picker);
-    messageEl.addEventListener("click", () => {
-      messageEl.classList.toggle("is-picker-open");
-    });
-  }
 
   renderReactionState(message);
   return messageEl;
@@ -1131,6 +2534,8 @@ function appendMessage(who, text, options = {}) {
     messageKey = null,
     attachment = null,
     conversationKey = getActiveConversationKey(),
+    reply = null,
+    senderId = null,
   } = options;
 
   if (!conversationKey) {
@@ -1152,9 +2557,11 @@ function appendMessage(who, text, options = {}) {
     messageKey,
     attachment,
     conversationKey,
+    senderId: senderId || (type === "sent" ? socket.id : peerId) || null,
+    reply: normalizeReply(reply),
+    edited: false,
     timestamp: Date.now(),
-    localReaction: null,
-    remoteReaction: null,
+    reactions: new Map(),
     tickStatus: type === "sent" ? "sent" : null,
     reactionButtons: [],
   };
@@ -1249,6 +2656,7 @@ function showConversation() {
 }
 
 function hideConversation() {
+  leaveComposerMode();
   saveDraft();
   welcomeEl.hidden = false;
   conversationEl.hidden = true;
@@ -1459,6 +2867,7 @@ async function selectPeer(id) {
   if (!peerKey) {
     return;
   }
+  leaveComposerMode();
   saveDraft();
   if (outgoingTypingPeerId && outgoingTypingPeerId !== id) {
     stopOutgoingTyping(outgoingTypingPeerId);
@@ -1489,6 +2898,7 @@ async function selectGroup(groupId) {
   if (!group) {
     return;
   }
+  leaveComposerMode();
   saveDraft();
   if (!group.members.includes(socket.id)) {
     socket.emit("join-group", { groupId });
@@ -1585,8 +2995,10 @@ function buildGroupMessageSignaturePayload({
   ciphertext,
   iv,
   attachmentMeta = null,
+  replyCiphertext = null,
+  replyIv = null,
 }) {
-  return JSON.stringify({
+  const payload = {
     kind: "group-message",
     groupId,
     keyId,
@@ -1595,7 +3007,12 @@ function buildGroupMessageSignaturePayload({
     ciphertext,
     iv,
     attachmentMeta,
-  });
+  };
+  if (replyCiphertext && replyIv) {
+    payload.replyCiphertext = replyCiphertext;
+    payload.replyIv = replyIv;
+  }
+  return JSON.stringify(payload);
 }
 
 function resetGroupSenderKeyState(state, memberSnapshot) {
@@ -1700,6 +3117,8 @@ async function processIncomingGroupMessage(
     msgId,
     attachmentMeta,
     senderSigningKey,
+    replyCiphertext,
+    replyIv,
   } = payload;
   const group = groups.get(groupId);
   if (!group || !group.members.includes(socket.id)) {
@@ -1732,6 +3151,8 @@ async function processIncomingGroupMessage(
             ciphertext,
             iv,
             attachmentMeta,
+            replyCiphertext,
+            replyIv,
           }),
           signature,
         )
@@ -1746,28 +3167,44 @@ async function processIncomingGroupMessage(
     );
     return true;
   }
+  if (msgType === "edit" || msgType === "delete") {
+    try {
+      const payloadText = await decrypt(senderKeyEntry.key, ciphertext, iv);
+      applyIncomingControl({
+        msgType,
+        from,
+        conversationKey,
+        parsed: parseControlPayload(payloadText),
+      });
+    } catch (error) {
+      appendMessage("system", `[group update failed: ${error.message}]`, {
+        type: "error",
+        conversationKey,
+      });
+    }
+    return true;
+  }
   if (msgType === "attachment") {
     const attachmentBytes = await decryptBytes(
       senderKeyEntry.key,
       ciphertext,
       iv,
     );
-    const viewOnce = Boolean(attachmentMeta?.viewOnce);
-    const attachment = {
-      ...attachmentMeta,
-      viewOnce,
-      opened: false,
-      bytes: viewOnce ? attachmentBytes : null,
-      downloadUrl: viewOnce
-        ? null
-        : createAttachmentUrl(attachmentBytes, attachmentMeta?.mimeType),
-    };
+    const attachment = buildIncomingAttachment(attachmentMeta, attachmentBytes);
+    const reply = await readReplyCipher(
+      senderKeyEntry.key,
+      replyCiphertext,
+      replyIv,
+    );
     appendMessage(senderLabel, "", {
       type: "received",
       verified,
       msgId,
+      peerId: from,
+      senderId: from,
       messageKey: getGroupMessageKey(groupId, from, msgId),
       attachment,
+      reply,
       conversationKey,
     });
     maybeShowNotification(
@@ -1778,16 +3215,20 @@ async function processIncomingGroupMessage(
     );
   } else {
     const plaintext = await decrypt(senderKeyEntry.key, ciphertext, iv);
-    appendMessage(senderLabel, plaintext, {
+    const decoded = decodeTextBody(plaintext);
+    appendMessage(senderLabel, decoded.text, {
       type: "received",
       verified,
       msgId,
+      peerId: from,
+      senderId: from,
+      reply: decoded.reply,
       messageKey: getGroupMessageKey(groupId, from, msgId),
       conversationKey,
     });
     maybeShowNotification(
       `New group message in ${group.name}`,
-      `${senderLabel}: ${plaintext}`,
+      `${senderLabel}: ${decoded.text}`,
       `group-message-${groupId}-${msgId}`,
       conversationKey,
     );
@@ -1875,6 +3316,7 @@ async function handleIncomingGroupSenderKey({
 }
 
 function closeMediaComposer() {
+  mediaPrepareToken += 1;
   if (pendingMediaUrl) {
     URL.revokeObjectURL(pendingMediaUrl);
   }
@@ -1884,55 +3326,92 @@ function closeMediaComposer() {
   mediaModalEl.hidden = true;
   attachmentInputEl.value = "";
   viewOnceToggleEl.checked = false;
+  mediaSendBtnEl.disabled = false;
+  mediaSendBtnEl.textContent = "Send";
 }
 
-function openMediaComposer(file) {
+async function openMediaComposer(file) {
   if (!selectedPeer && !selectedGroupId) {
     return;
   }
   if (!file) {
     return;
   }
-  if (!file.type.startsWith("image/") && !file.type.startsWith("video/")) {
-    showToast("Please choose a photo or video.", "error");
-    return;
-  }
   if (file.size === 0) {
     showToast("Empty files cannot be shared.", "error");
     return;
   }
-  if (file.size > ATTACHMENT_SIZE_LIMIT) {
+  const pickLimit = fileLooksLikeImage(file)
+    ? IMAGE_PICK_LIMIT
+    : ATTACHMENT_SIZE_LIMIT;
+  if (file.size > pickLimit) {
     showToast(
-      `That file is too large. Max ${formatFileSize(ATTACHMENT_SIZE_LIMIT)}.`,
+      fileLooksLikeImage(file)
+        ? "That photo is too large to prepare on this phone."
+        : `Videos must be under ${formatFileSize(ATTACHMENT_SIZE_LIMIT)}.`,
       "error",
     );
+    attachmentInputEl.value = "";
     return;
   }
+  const token = ++mediaPrepareToken;
   if (pendingMediaUrl) {
     URL.revokeObjectURL(pendingMediaUrl);
   }
-  pendingMediaFile = file;
-  pendingMediaUrl = URL.createObjectURL(file);
+  pendingMediaFile = null;
+  pendingMediaUrl = null;
   mediaPreviewEl.replaceChildren();
-  if (file.type.startsWith("video/")) {
-    const video = document.createElement("video");
-    video.src = pendingMediaUrl;
-    video.controls = true;
-    video.playsInline = true;
-    mediaPreviewEl.appendChild(video);
-  } else {
-    const image = document.createElement("img");
-    image.src = pendingMediaUrl;
-    image.alt = file.name;
-    mediaPreviewEl.appendChild(image);
-  }
-  mediaMetaEl.textContent = `${file.name} · ${formatFileSize(file.size)}`;
+  const preparing = document.createElement("p");
+  preparing.className = "media-meta";
+  preparing.textContent = "Preparing…";
+  mediaPreviewEl.appendChild(preparing);
+  mediaMetaEl.textContent = file.name
+    ? `${file.name} · ${formatFileSize(file.size)}`
+    : "";
   viewOnceRowEl.hidden = false;
   viewOnceToggleEl.checked = false;
+  mediaSendBtnEl.disabled = true;
   mediaModalEl.hidden = false;
+  try {
+    const prepared = await prepareOutgoingFile(file);
+    if (token !== mediaPrepareToken) {
+      return;
+    }
+    if (prepared.size > ATTACHMENT_SIZE_LIMIT) {
+      throw new Error(
+        `That file is too large. Max ${formatFileSize(ATTACHMENT_SIZE_LIMIT)}.`,
+      );
+    }
+    pendingMediaFile = prepared;
+    pendingMediaUrl = URL.createObjectURL(prepared);
+    mediaPreviewEl.replaceChildren();
+    if (prepared.type.startsWith("video/")) {
+      const video = document.createElement("video");
+      video.src = pendingMediaUrl;
+      video.controls = true;
+      video.playsInline = true;
+      video.setAttribute("playsinline", "");
+      mediaPreviewEl.appendChild(video);
+    } else {
+      const image = await loadHtmlImage(pendingMediaUrl);
+      if (token !== mediaPrepareToken) {
+        return;
+      }
+      const canvas = drawContainCanvas(image, 960, 640);
+      mediaPreviewEl.appendChild(canvas);
+    }
+    mediaMetaEl.textContent = `${prepared.name} · ${formatFileSize(prepared.size)}`;
+    mediaSendBtnEl.disabled = false;
+  } catch (error) {
+    if (token !== mediaPrepareToken) {
+      return;
+    }
+    closeMediaComposer();
+    showToast(error.message || "Could not use that file.", "error");
+  }
 }
 
-async function sendDirectAttachment(file, viewOnce) {
+async function sendDirectAttachment(file, viewOnce, reply = null) {
   if (!selectedPeer || !file) {
     return;
   }
@@ -1949,9 +3428,13 @@ async function sendDirectAttachment(file, viewOnce) {
     targetPeer.key,
   );
   const { ciphertext, iv } = await encryptBytes(sharedKey, bytes);
+  const cleanReply = normalizeReply(reply);
+  const replyCipher = cleanReply
+    ? await encrypt(sharedKey, JSON.stringify(cleanReply))
+    : null;
   const signature = await signMessage(
     mySigningKeyPair.privateKey,
-    buildAttachmentSignaturePayload(attachmentMeta, ciphertext, iv),
+    buildAttachmentSignaturePayload(attachmentMeta, ciphertext, iv, replyCipher),
   );
   const msgId = generateMsgId();
   socket.emit("send-message", {
@@ -1960,6 +3443,8 @@ async function sendDirectAttachment(file, viewOnce) {
     ciphertext,
     iv,
     attachmentMeta,
+    replyCiphertext: replyCipher?.ciphertext || null,
+    replyIv: replyCipher?.iv || null,
     senderPublicKey: myPublicKeyJwk,
     senderSigningKey: mySigningPublicKeyJwk,
     signature,
@@ -1971,6 +3456,8 @@ async function sendDirectAttachment(file, viewOnce) {
     verified: true,
     msgId,
     peerId: targetPeer.id,
+    senderId: socket.id,
+    reply: cleanReply,
     messageKey: getSentMessageKey(msgId),
     attachment: {
       ...attachmentMeta,
@@ -1985,7 +3472,7 @@ async function sendDirectAttachment(file, viewOnce) {
   }
 }
 
-async function sendGroupAttachment(file, viewOnce) {
+async function sendGroupAttachment(file, viewOnce, reply = null) {
   if (!selectedGroupId || !file) {
     return;
   }
@@ -2005,6 +3492,10 @@ async function sendGroupAttachment(file, viewOnce) {
     viewOnce,
   });
   const { ciphertext, iv } = await encryptBytes(state.mySenderKey, bytes);
+  const cleanReply = normalizeReply(reply);
+  const replyCipher = cleanReply
+    ? await encrypt(state.mySenderKey, JSON.stringify(cleanReply))
+    : null;
   const msgId = generateMsgId();
   const signature = await signMessage(
     mySigningKeyPair.privateKey,
@@ -2016,6 +3507,8 @@ async function sendGroupAttachment(file, viewOnce) {
       ciphertext,
       iv,
       attachmentMeta,
+      replyCiphertext: replyCipher?.ciphertext || null,
+      replyIv: replyCipher?.iv || null,
     }),
   );
   socket.emit("send-group-message", {
@@ -2025,6 +3518,8 @@ async function sendGroupAttachment(file, viewOnce) {
     ciphertext,
     iv,
     attachmentMeta,
+    replyCiphertext: replyCipher?.ciphertext || null,
+    replyIv: replyCipher?.iv || null,
     senderSigningKey: mySigningPublicKeyJwk,
     signature,
     msgId,
@@ -2033,6 +3528,8 @@ async function sendGroupAttachment(file, viewOnce) {
     type: "sent",
     verified: true,
     msgId,
+    senderId: socket.id,
+    reply: cleanReply,
     messageKey: getGroupMessageKey(selectedGroupId, socket.id, msgId),
     attachment: {
       ...attachmentMeta,
@@ -2047,6 +3544,7 @@ async function sendGroupAttachment(file, viewOnce) {
 async function sendPendingMedia() {
   const file = pendingMediaFile;
   const viewOnce = viewOnceToggleEl.checked;
+  const reply = currentReply();
   if (!file) {
     return;
   }
@@ -2054,11 +3552,12 @@ async function sendPendingMedia() {
   mediaSendBtnEl.textContent = "Sending…";
   try {
     if (selectedGroupId) {
-      await sendGroupAttachment(file, viewOnce);
+      await sendGroupAttachment(file, viewOnce, reply);
     } else {
-      await sendDirectAttachment(file, viewOnce);
+      await sendDirectAttachment(file, viewOnce, reply);
     }
     closeMediaComposer();
+    clearReplyDraft();
   } catch (error) {
     showToast(error.message || "Could not send media", "error");
   } finally {
@@ -2072,14 +3571,16 @@ async function sendDirectText(text) {
     return;
   }
   const targetPeer = selectedPeer;
+  const reply = currentReply();
   const sharedKey = await deriveSharedKey(
     myKeyPair.privateKey,
     targetPeer.key,
   );
-  const { ciphertext, iv } = await encrypt(sharedKey, text);
+  const body = encodeTextBody(text, reply);
+  const { ciphertext, iv } = await encrypt(sharedKey, body);
   const signature = await signMessage(
     mySigningKeyPair.privateKey,
-    buildTextSignaturePayload(text),
+    buildTextSignaturePayload(text, reply),
   );
   const msgId = generateMsgId();
   socket.emit("send-message", {
@@ -2098,6 +3599,8 @@ async function sendDirectText(text) {
     verified: true,
     msgId,
     peerId: targetPeer.id,
+    senderId: socket.id,
+    reply,
     messageKey: getSentMessageKey(msgId),
     conversationKey: peerConversationKey(targetPeer.id),
   });
@@ -2118,7 +3621,9 @@ async function sendGroupText(text) {
   if (!state?.mySenderKey || !state.mySenderKeyId) {
     throw new Error("sender key unavailable");
   }
-  const { ciphertext, iv } = await encrypt(state.mySenderKey, text);
+  const reply = currentReply();
+  const body = encodeTextBody(text, reply);
+  const { ciphertext, iv } = await encrypt(state.mySenderKey, body);
   const msgId = generateMsgId();
   const signature = await signMessage(
     mySigningKeyPair.privateKey,
@@ -2145,6 +3650,8 @@ async function sendGroupText(text) {
     type: "sent",
     verified: true,
     msgId,
+    senderId: socket.id,
+    reply,
     messageKey: getGroupMessageKey(selectedGroupId, socket.id, msgId),
     conversationKey: groupConversationKey(selectedGroupId),
   });
@@ -2211,45 +3718,168 @@ function setCallChrome(callType, statusText) {
   callCameraBtnEl.textContent = "Camera";
 }
 
-function createPeerConnection(peerId) {
-  const pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
-  pc.onicecandidate = (event) => {
-    if (event.candidate) {
-      signalCall(peerId, { type: "ice", candidate: event.candidate });
+function rememberEarlyIce(from, candidate) {
+  if (!from || !candidate) {
+    return;
+  }
+  const list = earlyIceByPeer.get(from) || [];
+  if (list.length < 64) {
+    list.push(candidate);
+  }
+  earlyIceByPeer.set(from, list);
+}
+
+function takeEarlyIce(from) {
+  const list = earlyIceByPeer.get(from) || [];
+  earlyIceByPeer.delete(from);
+  return list;
+}
+
+function flushLocalIce() {
+  if (!callSession) {
+    return;
+  }
+  const queued = callSession.pendingLocalIce.splice(0);
+  for (const candidate of queued) {
+    signalCall(callSession.peerId, { type: "ice", candidate });
+  }
+}
+
+function primeCallOutput() {
+  remoteVideoEl.playsInline = true;
+  remoteVideoEl.setAttribute("playsinline", "");
+  const play = remoteVideoEl.play();
+  if (play) {
+    play.catch(() => {});
+  }
+}
+
+function playRemoteStream(event) {
+  let stream = event.streams && event.streams[0];
+  if (!stream) {
+    stream =
+      remoteVideoEl.srcObject instanceof MediaStream
+        ? remoteVideoEl.srcObject
+        : new MediaStream();
+    stream.addTrack(event.track);
+  }
+  remoteVideoEl.srcObject = stream;
+  remoteVideoEl.playsInline = true;
+  const play = remoteVideoEl.play();
+  if (play) {
+    play.catch(() => {});
+  }
+}
+
+async function restartCallIce(pc) {
+  if (!callSession || callSession.pc !== pc || callSession.ending) {
+    return;
+  }
+  if (callSession.restarted || callSession.role !== "caller") {
+    if (callSession.restarted) {
+      void endCall({ notify: true, reason: "Call failed to connect" });
     }
+    return;
+  }
+  callSession.restarted = true;
+  callStateEl.textContent = "Reconnecting…";
+  try {
+    callSession.offerSent = false;
+    const offer = await pc.createOffer({ iceRestart: true });
+    if (!callSession || callSession.pc !== pc) {
+      return;
+    }
+    await pc.setLocalDescription(offer);
+    signalCall(callSession.peerId, {
+      type: "offer",
+      sdp: pc.localDescription,
+      callType: callSession.callType,
+      restart: true,
+    });
+    callSession.offerSent = true;
+    flushLocalIce();
+  } catch (error) {
+    console.warn("ice restart failed", error);
+    void endCall({ notify: true, reason: "Call failed to connect" });
+  }
+}
+
+function createPeerConnection(peerId) {
+  const pc = new RTCPeerConnection({
+    iceServers: ICE_SERVERS,
+    bundlePolicy: "max-bundle",
+    iceCandidatePoolSize: 2,
+  });
+  pc.onicecandidate = (event) => {
+    if (!event.candidate || !callSession || callSession.pc !== pc || callSession.ending) {
+      return;
+    }
+    const candidate = event.candidate.toJSON();
+    const hold =
+      (callSession.role === "caller" && !callSession.offerSent) ||
+      (callSession.role === "callee" && !callSession.answerSent);
+    if (hold) {
+      callSession.pendingLocalIce.push(candidate);
+      return;
+    }
+    signalCall(callSession.peerId || peerId, { type: "ice", candidate });
   };
   pc.ontrack = (event) => {
-    remoteVideoEl.srcObject =
-      event.streams[0] || new MediaStream([event.track]);
+    playRemoteStream(event);
   };
   pc.onconnectionstatechange = () => {
-    if (!callSession || callSession.pc !== pc) {
+    if (!callSession || callSession.pc !== pc || callSession.ending) {
       return;
     }
     if (pc.connectionState === "connected") {
       onCallConnected();
-    } else if (
-      pc.connectionState === "failed" ||
-      pc.connectionState === "closed"
+    }
+  };
+  pc.oniceconnectionstatechange = () => {
+    if (!callSession || callSession.pc !== pc || callSession.ending) {
+      return;
+    }
+    if (
+      pc.iceConnectionState === "connected" ||
+      pc.iceConnectionState === "completed"
     ) {
-      void endCall({ notify: false, reason: "Call ended" });
+      onCallConnected();
+    } else if (pc.iceConnectionState === "failed") {
+      void restartCallIce(pc);
     }
   };
   return pc;
 }
 
 async function getCallMedia(callType, facingMode = "user") {
-  return navigator.mediaDevices.getUserMedia({
-    audio: true,
-    video:
-      callType === "video"
-        ? {
-            facingMode: { ideal: facingMode },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
-          }
-        : false,
-  });
+  const spoken = {
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+  };
+  const attempts =
+    callType === "video"
+      ? [
+          { audio: spoken, video: { facingMode: { ideal: facingMode } } },
+          { audio: true, video: { facingMode } },
+          { audio: true, video: true },
+        ]
+      : [
+          { audio: spoken, video: false },
+          { audio: true, video: false },
+        ];
+  let lastError = null;
+  for (const constraints of attempts) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (error) {
+      lastError = error;
+      if (error?.name === "NotAllowedError" || error?.name === "SecurityError") {
+        throw error;
+      }
+    }
+  }
+  throw lastError || new Error("Could not access the microphone.");
 }
 
 function updateLocalPreviewMirror(facingMode) {
@@ -2361,6 +3991,10 @@ async function flushIce() {
 
 function cleanupCall() {
   stopRingtone();
+  if (callSession) {
+    callSession.ending = true;
+    earlyIceByPeer.delete(callSession.peerId);
+  }
   if (callSession?.timeout) {
     window.clearTimeout(callSession.timeout);
   }
@@ -2375,6 +4009,11 @@ function cleanupCall() {
   }
   localVideoEl.srcObject = null;
   localVideoEl.classList.remove("mirrored");
+  try {
+    remoteVideoEl.pause();
+  } catch {
+    // already stopped
+  }
   remoteVideoEl.srcObject = null;
   incomingCallEl.hidden = true;
   activeCallEl.hidden = true;
@@ -2410,12 +4049,10 @@ async function startCall(callType) {
     return;
   }
   const peerId = selectedPeer.id;
+  primeCallOutput();
   try {
     const localStream = await getCallMedia(callType, "user");
     const pc = createPeerConnection(peerId);
-    localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
-    localVideoEl.srcObject = localStream;
-    updateLocalPreviewMirror("user");
     const openedVideo = localStream.getVideoTracks()[0];
     callSession = {
       peerId,
@@ -2423,11 +4060,24 @@ async function startCall(callType) {
       role: "caller",
       pc,
       localStream,
-      pendingIce: [],
+      pendingIce: takeEarlyIce(peerId),
+      pendingLocalIce: [],
+      offerSent: false,
+      answerSent: true,
       startedAt: null,
+      restarted: false,
+      ending: false,
       facingMode: openedVideo?.getSettings?.().facingMode || "user",
       videoDeviceId: openedVideo?.getSettings?.().deviceId || "",
     };
+    localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
+    localVideoEl.srcObject = localStream;
+    localVideoEl.playsInline = true;
+    updateLocalPreviewMirror("user");
+    const localPlay = localVideoEl.play();
+    if (localPlay) {
+      localPlay.catch(() => {});
+    }
     void refreshCameraFlipAvailability();
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
@@ -2436,6 +4086,8 @@ async function startCall(callType) {
       sdp: pc.localDescription,
       callType,
     });
+    callSession.offerSent = true;
+    flushLocalIce();
     setCallChrome(callType, "Calling…");
     activeCallEl.hidden = false;
     callSession.timeout = window.setTimeout(() => {
@@ -2456,17 +4108,27 @@ async function acceptCall() {
     window.clearTimeout(callSession.timeout);
     callSession.timeout = null;
   }
+  primeCallOutput();
   try {
     const localStream = await getCallMedia(callSession.callType, "user");
     const pc = createPeerConnection(callSession.peerId);
-    localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
-    localVideoEl.srcObject = localStream;
     callSession.pc = pc;
     callSession.localStream = localStream;
+    callSession.offerSent = true;
+    callSession.answerSent = false;
+    callSession.pendingLocalIce = [];
+    callSession.ending = false;
+    localStream.getTracks().forEach((track) => pc.addTrack(track, localStream));
+    localVideoEl.srcObject = localStream;
+    localVideoEl.playsInline = true;
     const openedVideo = localStream.getVideoTracks()[0];
     callSession.facingMode = openedVideo?.getSettings?.().facingMode || "user";
     callSession.videoDeviceId = openedVideo?.getSettings?.().deviceId || "";
     updateLocalPreviewMirror(callSession.facingMode);
+    const localPlay = localVideoEl.play();
+    if (localPlay) {
+      localPlay.catch(() => {});
+    }
     void refreshCameraFlipAvailability();
     await pc.setRemoteDescription(callSession.remoteOffer);
     await flushIce();
@@ -2476,6 +4138,8 @@ async function acceptCall() {
       type: "answer",
       sdp: pc.localDescription,
     });
+    callSession.answerSent = true;
+    flushLocalIce();
     incomingCallEl.hidden = true;
     setCallChrome(callSession.callType, "Connecting");
     activeCallEl.hidden = false;
@@ -2500,6 +4164,31 @@ async function handleCallSignal({ from, data }) {
     return;
   }
   if (data.type === "offer") {
+    if (
+      callSession &&
+      callSession.peerId === from &&
+      data.restart &&
+      callSession.pc &&
+      !callSession.ending
+    ) {
+      try {
+        await callSession.pc.setRemoteDescription(data.sdp);
+        await flushIce();
+        callSession.answerSent = false;
+        const answer = await callSession.pc.createAnswer();
+        await callSession.pc.setLocalDescription(answer);
+        signalCall(from, {
+          type: "answer",
+          sdp: callSession.pc.localDescription,
+          restart: true,
+        });
+        callSession.answerSent = true;
+        flushLocalIce();
+      } catch (error) {
+        console.warn("ice restart failed", error);
+      }
+      return;
+    }
     if (callSession) {
       signalCall(from, { type: "busy" });
       return;
@@ -2509,7 +4198,12 @@ async function handleCallSignal({ from, data }) {
       callType: data.callType === "video" ? "video" : "audio",
       role: "callee",
       remoteOffer: data.sdp,
-      pendingIce: [],
+      pendingIce: takeEarlyIce(from),
+      pendingLocalIce: [],
+      offerSent: true,
+      answerSent: false,
+      restarted: false,
+      ending: false,
       pc: null,
       localStream: null,
       startedAt: null,
@@ -2524,13 +4218,22 @@ async function handleCallSignal({ from, data }) {
     return;
   }
 
-  if (!callSession || callSession.peerId !== from) {
-    if (data.type === "ice" || data.type === "answer") {
-      return;
-    }
+  if (data.type === "ice" && (!callSession || callSession.peerId !== from)) {
+    rememberEarlyIce(from, data.candidate);
+    return;
   }
 
-  if (data.type === "answer" && callSession?.role === "caller") {
+  if (!callSession || callSession.peerId !== from) {
+    return;
+  }
+
+  if (data.type === "answer" && callSession.role === "caller") {
+    if (callSession.timeout && !callSession.startedAt) {
+      window.clearTimeout(callSession.timeout);
+      callSession.timeout = window.setTimeout(() => {
+        void endCall({ reason: "Call failed to connect" });
+      }, 25000);
+    }
     await callSession.pc.setRemoteDescription(data.sdp);
     await flushIce();
     callStateEl.textContent = "Connecting";
@@ -2538,9 +4241,6 @@ async function handleCallSignal({ from, data }) {
   }
 
   if (data.type === "ice") {
-    if (!callSession) {
-      return;
-    }
     if (!callSession.pc || !callSession.pc.remoteDescription) {
       callSession.pendingIce.push(data.candidate);
       return;
@@ -2720,6 +4420,14 @@ async function init() {
       ? themeParam
       : preferredTheme(),
   );
+  restoreWallpaper();
+  window
+    .matchMedia("(prefers-color-scheme: light)")
+    .addEventListener("change", () => {
+      if (themeMode === "system") {
+        applyTheme("system");
+      }
+    });
   backBtnEl.innerHTML = ICONS.back;
   verifyBtnEl.innerHTML = ICONS.shield;
   audioCallBtnEl.innerHTML = ICONS.phone;
@@ -2727,9 +4435,12 @@ async function init() {
   attachBtnEl.innerHTML = ICONS.attach;
   sendBtnEl.innerHTML = ICONS.send;
   verifyCloseBtnEl.innerHTML = ICONS.close;
+  themeCloseBtnEl.innerHTML = ICONS.close;
   mediaCloseBtnEl.innerHTML = ICONS.close;
   lightboxCloseEl.innerHTML = ICONS.close;
   viewOnceCloseEl.innerHTML = ICONS.close;
+  composerContextCancelEl.innerHTML = ICONS.close;
+  bindVisualViewport();
   updateNotificationUI();
   displayNameInputEl.value = displayName;
   refreshOwnAvatar();
@@ -2934,6 +4645,8 @@ socket.on(
     signature,
     msgId,
     attachmentMeta,
+    replyCiphertext,
+    replyIv,
   }) => {
     socket.emit("msg-delivered", { to: from, msgId });
     typingPeers.delete(from);
@@ -2956,7 +4669,37 @@ socket.on(
       );
       const messageKey = getReceivedMessageKey(from, msgId);
       const senderLabel = getDisplayName(from);
-      if (msgType === "attachment") {
+      if (msgType === "edit" || msgType === "delete") {
+        const payloadText = await decrypt(sharedKey, ciphertext, iv);
+        const parsed = parseControlPayload(payloadText);
+        const signedText = JSON.stringify({
+          msgType,
+          targetMsgId: parsed.targetMsgId,
+          text: msgType === "edit" ? parsed.text || "" : "",
+        });
+        const verified =
+          signingKey && signature
+            ? await verifySignature(signingKey, signedText, signature)
+            : false;
+        if (!verified) {
+          appendMessage(
+            "system",
+            `[update rejected from ${senderLabel}: signature verification failed]`,
+            { type: "error", conversationKey },
+          );
+        } else {
+          applyIncomingControl({
+            msgType,
+            from,
+            conversationKey,
+            parsed,
+          });
+        }
+      } else if (msgType === "attachment") {
+        const replyCipher =
+          replyCiphertext && replyIv
+            ? { ciphertext: replyCiphertext, iv: replyIv }
+            : null;
         const verified =
           signingKey && signature
             ? await verifySignature(
@@ -2965,28 +4708,28 @@ socket.on(
                   attachmentMeta,
                   ciphertext,
                   iv,
+                  replyCipher,
                 ),
                 signature,
               )
             : false;
         const attachmentBytes = await decryptBytes(sharedKey, ciphertext, iv);
-        const viewOnce = Boolean(attachmentMeta?.viewOnce);
-        const attachment = {
-          ...attachmentMeta,
-          viewOnce,
-          opened: false,
-          bytes: viewOnce ? attachmentBytes : null,
-          downloadUrl: viewOnce
-            ? null
-            : createAttachmentUrl(attachmentBytes, attachmentMeta?.mimeType),
-        };
+        const attachment = buildIncomingAttachment(
+          attachmentMeta,
+          attachmentBytes,
+        );
+        const reply = verified
+          ? await readReplyCipher(sharedKey, replyCiphertext, replyIv)
+          : null;
         appendMessage(senderLabel, "", {
           type: "received",
           verified,
           msgId,
           peerId: from,
+          senderId: from,
           messageKey,
           attachment,
+          reply,
           conversationKey,
         });
         maybeShowNotification(
@@ -2997,25 +4740,35 @@ socket.on(
         );
       } else {
         const plaintext = await decrypt(sharedKey, ciphertext, iv);
-        const verified =
-          signingKey && signature
-            ? await verifySignature(
-                signingKey,
-                buildTextSignaturePayload(plaintext),
-                signature,
-              )
-            : false;
-        appendMessage(senderLabel, plaintext, {
+        const decoded = decodeTextBody(plaintext);
+        let verified = false;
+        if (signingKey && signature) {
+          verified = await verifySignature(
+            signingKey,
+            buildTextSignaturePayload(decoded.text, decoded.reply),
+            signature,
+          );
+          if (!verified && !decoded.reply) {
+            verified = await verifySignature(
+              signingKey,
+              buildTextSignaturePayload(plaintext),
+              signature,
+            );
+          }
+        }
+        appendMessage(senderLabel, decoded.text, {
           type: "received",
           verified,
           msgId,
           peerId: from,
+          senderId: from,
+          reply: decoded.reply,
           messageKey,
           conversationKey,
         });
         maybeShowNotification(
           `New message from ${senderLabel}`,
-          plaintext,
+          decoded.text,
           `message-${from}`,
           conversationKey,
         );
@@ -3032,21 +4785,35 @@ socket.on(
 );
 
 socket.on("message-reaction", ({ from, msgId, emoji, action }) => {
-  const message = messageRegistry.get(getSentMessageKey(msgId));
+  const message =
+    messageRegistry.get(getSentMessageKey(msgId)) ||
+    messageRegistry.get(getReceivedMessageKey(from, msgId));
   if (!message) {
     return;
   }
-  message.remoteReaction = action === "remove" ? null : emoji;
-  renderReactionState(message);
+  applyRemoteReaction(message, from, emoji, action);
   if (action === "add") {
     maybeShowNotification(
       `${getDisplayName(from)} reacted ${emoji}`,
-      "to one of your messages",
+      "to a message",
       `reaction-${msgId}`,
       message.conversationKey,
     );
   }
 });
+
+socket.on(
+  "group-message-reaction",
+  ({ from, groupId, msgId, senderId, emoji, action }) => {
+    const message = messageRegistry.get(
+      getGroupMessageKey(groupId, senderId, msgId),
+    );
+    if (!message) {
+      return;
+    }
+    applyRemoteReaction(message, from, emoji, action);
+  },
+);
 
 socket.on("view-once-opened", ({ msgId }) => {
   const message = messageRegistry.get(getSentMessageKey(msgId));
@@ -3075,7 +4842,39 @@ socket.on("call-signal", (payload) => {
   void handleCallSignal(payload);
 });
 
-themeBtnEl.addEventListener("click", toggleTheme);
+themeBtnEl.addEventListener("click", openThemePanel);
+themeCloseBtnEl.addEventListener("click", () => {
+  themeModalEl.hidden = true;
+});
+themeModalEl.addEventListener("click", (event) => {
+  if (event.target === themeModalEl) {
+    themeModalEl.hidden = true;
+  }
+});
+themeModesEl.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-theme-mode]");
+  if (!button) {
+    return;
+  }
+  applyTheme(button.dataset.themeMode);
+});
+wallpaperGridEl.addEventListener("click", (event) => {
+  const button = event.target.closest("[data-wallpaper-id]");
+  if (!button) {
+    return;
+  }
+  applyWallpaper(button.dataset.wallpaperId);
+});
+wallpaperPhotoChooseEl.addEventListener("click", () => {
+  wallpaperPhotoInputEl.click();
+});
+wallpaperPhotoInputEl.addEventListener("change", () => {
+  const file = wallpaperPhotoInputEl.files?.[0];
+  void handleWallpaperPhoto(file);
+});
+wallpaperPhotoClearEl.addEventListener("click", () => {
+  applyWallpaper("default");
+});
 notificationsBtnEl.addEventListener("click", requestNotifications);
 backBtnEl.addEventListener("click", hideConversation);
 
@@ -3133,15 +4932,36 @@ composerEl.addEventListener("submit", async (event) => {
     return;
   }
   try {
-    if (selectedGroupId) {
-      await sendGroupText(text);
+    if (editingMessage) {
+      const target = editingMessage;
+      if (!canEdit(target)) {
+        showToast("The 2 minute edit window has passed.");
+        leaveComposerMode();
+        restoreDraft();
+        return;
+      }
+      await emitEdit(target, text);
+      applyMessageEdit(target, text);
+      editingMessage = null;
+      draftBeforeEdit = null;
+      composerContextEl.hidden = true;
+      msgInputEl.value = "";
+      saveDraft();
+      resizeComposer();
     } else {
-      await sendDirectText(text);
+      if (selectedGroupId) {
+        await sendGroupText(text);
+      } else {
+        await sendDirectText(text);
+      }
+      msgInputEl.value = "";
+      clearReplyDraft();
+      saveDraft();
+      resizeComposer();
     }
-    msgInputEl.value = "";
-    saveDraft();
-    resizeComposer();
     msgInputEl.focus();
+    stickToBottom = true;
+    chatEl.scrollTop = chatEl.scrollHeight;
   } catch (error) {
     showToast(error.message || "Send failed", "error");
   }
@@ -3226,7 +5046,6 @@ callMuteBtnEl.addEventListener("click", toggleMute);
 callCameraBtnEl.addEventListener("click", toggleCamera);
 callFlipBtnEl.addEventListener("click", () => void switchCamera());
 
-myAvatarEl.addEventListener("click", () => avatarInputEl.click());
 avatarInputEl.addEventListener("change", (event) => {
   const [file] = event.target.files || [];
   void handleAvatarFile(file);
@@ -3357,9 +5176,11 @@ function setupCaptureGuards() {
     }
   });
   window.addEventListener("blur", () => {
-    if (viewOnceOpen) {
-      consumeViewOnce();
-    }
+    window.setTimeout(() => {
+      if (viewOnceOpen && document.visibilityState === "hidden") {
+        consumeViewOnce();
+      }
+    }, 250);
   });
   window.addEventListener("pagehide", () => {
     if (viewOnceOpen) {
@@ -3386,11 +5207,39 @@ window.addEventListener("beforeunload", () => {
   }
 });
 
+composerContextCancelEl.addEventListener("click", () => {
+  leaveComposerMode();
+  restoreDraft();
+});
+selectCancelEl.addEventListener("click", () => {
+  exitSelection();
+});
+selectDeleteEl.addEventListener("click", () => {
+  const messages = [];
+  for (const key of selectedKeys) {
+    const message = messageRegistry.get(key);
+    if (message) {
+      messages.push(message);
+    }
+  }
+  exitSelection();
+  void deleteMessages(messages);
+});
+
 document.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") {
     return;
   }
-  if (!verifyModalEl.hidden) {
+  if (selectionMode) {
+    exitSelection();
+  } else if (!composerContextEl.hidden) {
+    leaveComposerMode();
+    restoreDraft();
+  } else if (chatEl.querySelector(".msg.is-picker-open")) {
+    closeReactionPickers();
+  } else if (!themeModalEl.hidden) {
+    themeModalEl.hidden = true;
+  } else if (!verifyModalEl.hidden) {
     verifyModalEl.hidden = true;
   } else if (!mediaModalEl.hidden) {
     closeMediaComposer();
